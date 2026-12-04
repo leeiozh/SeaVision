@@ -1,6 +1,6 @@
 import sys
 from socket import (socket, error, timeout as _socket_timeout,
-                    AF_INET, SOCK_DGRAM, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF)
+                    AF_INET, SOCK_DGRAM, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF, SO_BROADCAST)
 
 _FRAME_SIZE_BYTES = 4096 * 2 * 1032   # ≈ 8.45 MB
 
@@ -15,11 +15,11 @@ _FRAME_SIZE_BYTES = 4096 * 2 * 1032   # ≈ 8.45 MB
 SocketTimeout = (_socket_timeout, TimeoutError)
 
 
-def create_inp_socket(ip, port, size=0):
+def create_inp_socket(ip, port, size=0, warn_frame=True):
     """Create, configure, and bind a UDP receive socket.
 
-    size — receive buffer size in MB (0 = OS default).  Warns if the actual
-    buffer is smaller than one full radar frame (~8.45 MB).
+    size — receive buffer size in MB (0 = OS default).  When warn_frame=True,
+    warns if the actual buffer is smaller than one full radar frame (~8.45 MB).
     Calls sys.exit(1) on bind failure.
     """
     try:
@@ -28,14 +28,15 @@ def create_inp_socket(ip, port, size=0):
             requested = 1024 * 1024 * size
             sock.setsockopt(SOL_SOCKET, SO_RCVBUF, requested)
             actual = sock.getsockopt(SOL_SOCKET, SO_RCVBUF)
-            if actual < _FRAME_SIZE_BYTES:
-                print(
-                    f'[service] WARNING: UDP recv buffer {actual//1024} KB < '
-                    f'frame size {_FRAME_SIZE_BYTES//1024//1024} MB — packet drops likely!\n'
-                    f'  Fix: sudo sysctl -w net.core.rmem_max=33554432'
-                )
-            else:
-                print(f'[service] UDP recv buffer OK: {actual//1024//1024} MB')
+            if warn_frame:
+                if actual < _FRAME_SIZE_BYTES:
+                    print(
+                        f'[service] WARNING: UDP recv buffer {actual//1024} KB < '
+                        f'frame size {_FRAME_SIZE_BYTES//1024//1024} MB — packet drops likely!\n'
+                        f'  Fix: sudo sysctl -w net.core.rmem_max=33554432'
+                    )
+                else:
+                    print(f'[service] UDP recv buffer OK: {actual//1024//1024} MB')
         sock.bind((ip, port))
         return sock
     except error as err:
@@ -44,11 +45,20 @@ def create_inp_socket(ip, port, size=0):
 
 
 def create_out_socket(port, size=0):
-    """Create an unbound UDP send socket.  size — send buffer in MB (0 = OS default)."""
+    """Create an unbound non-blocking UDP send socket (SO_BROADCAST enabled).
+
+    Non-blocking mode ensures a congested or disconnected external LAN adapter
+    (e.g. 10.10.10.*) can never stall local loopback output or radar input.
+    """
     try:
         sock = socket(AF_INET, SOCK_DGRAM)
         if size != 0:
             sock.setsockopt(SOL_SOCKET, SO_SNDBUF, 1024 * 1024 * size)
+        try:
+            sock.setsockopt(SOL_SOCKET, SO_BROADCAST, 1)
+        except OSError:
+            pass
+        sock.setblocking(False)
         return sock
     except error as err:
         print(f"Failed to create and bind socket to {port}. Error: {err}")

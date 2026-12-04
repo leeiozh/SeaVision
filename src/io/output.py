@@ -124,7 +124,10 @@ class UdpOutputSink(OutputSink):
             data = self._pack_old(result.output)
         else:
             data = self._pack_new(result.output)
-        self.out_socket.sendto(data, (self.server_ip, self.server_port))
+        try:
+            self.out_socket.sendto(data, (self.server_ip, self.server_port))
+        except BlockingIOError:
+            pass
 
     def _pack_new(self, o):
         # Header layout (52 bytes):

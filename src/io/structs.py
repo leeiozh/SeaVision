@@ -1,6 +1,9 @@
+import calendar
 import numpy as np
-from typing import Optional
-from struct import calcsize, unpack, error
+from datetime import datetime, timezone
+from time import time
+from typing import Optional, Tuple
+from struct import Struct, calcsize, pack, unpack, error
 
 
 class ProtocolError(ValueError):
@@ -55,6 +58,7 @@ _BCK_PKT_SIZE = 1032
 _BCK_TYPE_EXPECTED = 8
 _BCK_HEADER_SIZE = 8
 _BCK_PAYLOAD_SIZE = 1024
+_BCK_HDR_STRUCT = Struct('<BHHBBB')
 
 
 class BackPack:
@@ -81,19 +85,15 @@ def parse_back_packet(pack: bytes) -> BackPack:
     if len(pack) != _BCK_PKT_SIZE:
         raise ProtocolError(f"Backscatter packet wrong size: expected {_BCK_PKT_SIZE}, got {len(pack)}", pack)
 
-    type_field = pack[0]
-    if type_field != _BCK_TYPE_EXPECTED:
-        raise ProtocolError(f"Unexpected backscatter packet type: {type_field}", pack)
-
     try:
-        num_line = unpack('<H', pack[1:3])[0]
-        step = unpack('<H', pack[3:5])[0] / 1000.0
-        raw_part_value = pack[5]
-        pulse = pack[7]
+        type_field, num_line, step_mm, raw_part_value, _pad, pulse = _BCK_HDR_STRUCT.unpack_from(pack, 0)
+        step = step_mm / 1000.0
         payload = pack[_BCK_HEADER_SIZE:_BCK_HEADER_SIZE + _BCK_PAYLOAD_SIZE]
-
     except error as e:
         raise ProtocolError("Failed to unpack backscatter header", pack) from e
+
+    if type_field != _BCK_TYPE_EXPECTED:
+        raise ProtocolError(f"Unexpected backscatter packet type: {type_field}", pack)
 
     part_index = raw_part_value - 1
 
@@ -176,6 +176,227 @@ def parse_navi_packet(data: bytes) -> Navi:
         raise ProtocolError(f'HDG out of range: {hdg}')
 
     return Navi(cog=cog, sog=sog, lat=lat, lon=lon, spd=spd, hdg=hdg)
+
+
+# Outgoing navigation UDP packet (with PC UTC clock timestamp): 28 bytes
+# <  little-endian
+# B  1 byte  type = 2 (navi + UTC ms timestamp; raw input navi is type = 1, 20 bytes)
+# 3x 3 bytes padding (0x00)
+# Q  8 bytes utc_ms — UTC Unix timestamp in milliseconds
+# h  2 bytes spd   — lag speed [m/s × 100], signed int16
+# H  2 bytes hdg   — gyro heading [° × 100], uint16 (0..36000)
+# i  4 bytes lat   — latitude [° × 1_000_000], signed int32
+# i  4 bytes lon   — longitude [° × 1_000_000], signed int32
+# H  2 bytes cog   — course over ground [° × 100], uint16 (0..36000)
+# H  2 bytes sog   — speed over ground [m/s × 100], uint16
+_NAV_OUT_TYPE = 2
+_NAV_OUT_PKT_FMT = '<B3x Q h H i i H H'
+_NAV_OUT_PKT_SIZE = calcsize(_NAV_OUT_PKT_FMT)  # 28
+
+
+def _clamp_int(val: float, scale: float, lo: int, hi: int) -> int:
+    if not np.isfinite(val):
+        return 0
+    return int(max(lo, min(hi, round(val * scale))))
+
+
+def pack_navi_packet(navi: Navi, utc_ms: Optional[int] = None) -> bytes:
+    """Pack a Navi snapshot + PC UTC clock timestamp (ms) into a 28-byte UDP packet."""
+    ts_ms = int(round(time() * 1000)) if utc_ms is None else int(utc_ms)
+    if ts_ms < 0:
+        ts_ms = 0
+    return pack(
+        _NAV_OUT_PKT_FMT,
+        _NAV_OUT_TYPE,
+        ts_ms,
+        _clamp_int(navi.spd, 100.0, -32768, 32767),
+        _clamp_int(navi.hdg % 360.0 if np.isfinite(navi.hdg) else 0.0, 100.0, 0, 36000),
+        _clamp_int(navi.lat, 1_000_000.0, -90_000_000, 90_000_000),
+        _clamp_int(navi.lon, 1_000_000.0, -180_000_000, 180_000_000),
+        _clamp_int(navi.cog % 360.0 if np.isfinite(navi.cog) else 0.0, 100.0, 0, 36000),
+        _clamp_int(navi.sog, 100.0, 0, 65535),
+    )
+
+
+def parse_navi_out_packet(data: bytes) -> Tuple[int, Navi]:
+    """Parse a 28-byte outgoing navigation packet into (utc_ms, Navi)."""
+    if len(data) < _NAV_OUT_PKT_SIZE:
+        raise ProtocolError(f'Navi-out packet too short: expected {_NAV_OUT_PKT_SIZE}, got {len(data)}')
+    try:
+        (type_field, utc_ms, spd_raw, hdg_raw,
+         lat_raw, lon_raw, cog_raw, sog_raw) = unpack(_NAV_OUT_PKT_FMT, data[:_NAV_OUT_PKT_SIZE])
+    except error as e:
+        raise ProtocolError("Failed to unpack navi-out packet", data) from e
+
+    if type_field != _NAV_OUT_TYPE:
+        raise ProtocolError(f'Unexpected navi-out packet type: {type_field}')
+
+    navi = Navi(
+        spd=spd_raw / 100.0,
+        hdg=hdg_raw / 100.0,
+        lat=lat_raw / 1_000_000.0,
+        lon=lon_raw / 1_000_000.0,
+        cog=cog_raw / 100.0,
+        sog=sog_raw / 100.0,
+    )
+    return utc_ms, navi
+
+
+# Outgoing NMEA 0183 navigation bundle (OpenCPN + MWS compatible):
+#   $GPRMC — UTC time/date (from PC clock), lat/lon, SOG [kn], COG [deg]
+#   $HEHDT — true gyro heading [deg]
+#   $VWVHW — true heading [deg] + water-relative lag speed STW [kn, km/h]
+_NMEA_KNOT_MS = 1852.0 / 3600.0
+
+
+def _nmea_sentence(body: str) -> str:
+    cs = 0
+    for ch in body:
+        cs ^= ord(ch)
+    return f"${body}*{cs:02X}\r\n"
+
+
+def _deg_to_nmea(val: float, is_lon: bool) -> Tuple[str, str]:
+    limit = 180.0 if is_lon else 90.0
+    if not np.isfinite(val):
+        val = 0.0
+    val = max(-limit, min(limit, float(val)))
+    if is_lon:
+        hemi = "W" if val < 0.0 else "E"
+    else:
+        hemi = "S" if val < 0.0 else "N"
+    abs_v = abs(val)
+    deg = int(abs_v)
+    mins = round((abs_v - deg) * 60.0, 6)
+    if mins >= 60.0:
+        mins -= 60.0
+        deg += 1
+    fmt_deg = f"{deg:03d}" if is_lon else f"{deg:02d}"
+    return f"{fmt_deg}{mins:09.6f}", hemi
+
+
+def _nmea_to_deg(raw: str, hemi: str) -> float:
+    v = float(raw)
+    deg = int(v // 100)
+    mins = v - deg * 100.0
+    out = deg + mins / 60.0
+    if hemi in ("S", "W"):
+        out = -out
+    return out
+
+
+def pack_navi_nmea(navi: Navi, utc_ms: Optional[int] = None) -> bytes:
+    """Pack a Navi snapshot + PC UTC clock timestamp (ms) into NMEA 0183 ASCII
+    sentences ($GPRMC + $HEHDT + $VWVHW) for OpenCPN and MWS.
+    """
+    ts_ms = int(round(time() * 1000)) if utc_ms is None else int(utc_ms)
+    if ts_ms < 0:
+        ts_ms = 0
+
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+    hhmmss = f"{dt.hour:02d}{dt.minute:02d}{dt.second:02d}.{ts_ms % 1000:03d}"
+    ddmmyy = f"{dt.day:02d}{dt.month:02d}{dt.year % 100:02d}"
+
+    pos_valid = bool(np.isfinite(navi.lat) and np.isfinite(navi.lon))
+    status = "A" if pos_valid else "V"
+    mode = "A" if pos_valid else "N"
+    lat_s, ns = _deg_to_nmea(navi.lat, is_lon=False)
+    lon_s, ew = _deg_to_nmea(navi.lon, is_lon=True)
+
+    sog_ms = max(0.0, float(navi.sog)) if np.isfinite(navi.sog) else 0.0
+    sog_kn = sog_ms / _NMEA_KNOT_MS
+    cog_deg = (float(navi.cog) % 360.0) if np.isfinite(navi.cog) else 0.0
+    hdg_deg = (float(navi.hdg) % 360.0) if np.isfinite(navi.hdg) else 0.0
+    spd_ms = float(navi.spd) if np.isfinite(navi.spd) else 0.0
+    spd_kn = spd_ms / _NMEA_KNOT_MS
+    spd_kmh = spd_ms * 3.6
+
+    rmc = _nmea_sentence(
+        f"GPRMC,{hhmmss},{status},{lat_s},{ns},{lon_s},{ew},"
+        f"{sog_kn:.3f},{cog_deg:.2f},{ddmmyy},,,{mode}"
+    )
+    hdt = _nmea_sentence(f"HEHDT,{hdg_deg:.2f},T")
+    vhw = _nmea_sentence(
+        f"VWVHW,{hdg_deg:.2f},T,,M,{spd_kn:.3f},N,{spd_kmh:.3f},K"
+    )
+    return (rmc + hdt + vhw).encode("ascii")
+
+
+def parse_navi_nmea(data: bytes) -> Tuple[int, Navi]:
+    """Parse an NMEA 0183 UDP datagram ($--RMC / $--HDT / $--VHW) into (utc_ms, Navi)."""
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError("NMEA packet is not valid ASCII", data) from exc
+
+    utc_ms = 0
+    hdg = 0.0
+    cog = 0.0
+    spd = 0.0
+    sog = 0.0
+    lat = 0.0
+    lon = 0.0
+    parsed_any = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("$") or "*" not in line:
+            raise ProtocolError(f"Malformed NMEA sentence: {line!r}", data)
+        body, cs_str = line[1:].rsplit("*", 1)
+        try:
+            want_cs = int(cs_str[:2], 16)
+        except ValueError as exc:
+            raise ProtocolError(f"Invalid NMEA checksum hex: {line!r}", data) from exc
+        got_cs = 0
+        for ch in body:
+            got_cs ^= ord(ch)
+        if got_cs != want_cs:
+            raise ProtocolError(
+                f"NMEA checksum mismatch: got {got_cs:02X}, expected {want_cs:02X}", data
+            )
+
+        fields = body.split(",")
+        tag = fields[0][-3:] if len(fields[0]) >= 5 else ""
+        try:
+            if tag == "RMC" and len(fields) >= 10:
+                t_str, d_str = fields[1], fields[9]
+                if len(t_str) >= 6 and len(d_str) == 6:
+                    hh, mm = int(t_str[0:2]), int(t_str[2:4])
+                    sec_f = float(t_str[4:])
+                    sec_i = int(sec_f)
+                    ms_i = int(round((sec_f - sec_i) * 1000.0))
+                    dd, mo, yy = int(d_str[0:2]), int(d_str[2:4]), int(d_str[4:6])
+                    year = (2000 + yy) if yy < 70 else (1900 + yy)
+                    epoch_s = calendar.timegm((year, mo, dd, hh, mm, sec_i, 0, 0, 0))
+                    utc_ms = epoch_s * 1000 + ms_i
+                if fields[2] == "A" and fields[3] and fields[5]:
+                    lat = _nmea_to_deg(fields[3], fields[4])
+                    lon = _nmea_to_deg(fields[5], fields[6])
+                if fields[7]:
+                    sog = float(fields[7]) * _NMEA_KNOT_MS
+                if fields[8]:
+                    cog = float(fields[8]) % 360.0
+                parsed_any = True
+            elif tag == "HDT" and len(fields) >= 2 and fields[1]:
+                hdg = float(fields[1]) % 360.0
+                parsed_any = True
+            elif tag == "VHW" and len(fields) >= 8:
+                if fields[5]:
+                    spd = float(fields[5]) * _NMEA_KNOT_MS
+                elif fields[7]:
+                    spd = float(fields[7]) / 3.6
+                if fields[1] and hdg == 0.0:
+                    hdg = float(fields[1]) % 360.0
+                parsed_any = True
+        except ValueError as exc:
+            raise ProtocolError(f"Invalid numeric field in NMEA: {line!r}", data) from exc
+
+    if not parsed_any:
+        raise ProtocolError("No supported NMEA navigation sentences found", data)
+
+    return utc_ms, Navi(hdg=hdg, cog=cog, spd=spd, sog=sog, lat=lat, lon=lon)
 
 
 class Wave:

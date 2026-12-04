@@ -5,3 +5,9 @@ batch_out*/
 .idea/
 *.npy
 *.png
+wheelhouse/
+.venv-win38/
+dist/
+dist-debug/
+build/
+build-debug/

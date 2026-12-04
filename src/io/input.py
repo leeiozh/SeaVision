@@ -1,11 +1,15 @@
 import os
+import select
 import numpy as np
 from glob import glob
 from time import time
-from typing import Optional
-from src.io.service import create_inp_socket, SocketTimeout
+from threading import Thread, Event
+from typing import List, Optional, Sequence, Tuple
+from src.io.service import create_inp_socket, create_out_socket, SocketTimeout
 from src.io.structs import Navi, BackData, BackPack, \
-    parse_navi_packet, parse_back_packet, ProtocolError, _NAV_PKT_SIZE, _BCK_PKT_SIZE, _BCK_PAYLOAD_SIZE
+    parse_navi_packet, pack_navi_packet, pack_navi_nmea, parse_back_packet, ProtocolError, \
+    _NAV_PKT_SIZE, _BCK_PKT_SIZE, _BCK_HEADER_SIZE, _BCK_PAYLOAD_SIZE, _BCK_TYPE_EXPECTED, \
+    _BCK_HDR_STRUCT
 from src.runtime.logger import setup_logger
 
 log = setup_logger("input")
@@ -40,25 +44,132 @@ class UdpInputSource(InputSource):
     threshold is hit (indicating the next antenna rotation has started).
     """
 
-    def __init__(self, my_ip, back_port, navi_port, aap, ardp):
-        self.back_socket = create_inp_socket(my_ip, back_port, 17)
-        self.navi_socket = create_inp_socket(my_ip, navi_port, 2)
+    def __init__(self, my_ip, back_port, navi_port, aap, ardp,
+                 navi_out_addr: Optional[Tuple[str, int]] = None,
+                 navi_out_format: str = "nmea",
+                 navi_out_targets: Optional[Sequence[Tuple[str, int, str]]] = None,
+                 navi_out_hz: float = 2.0):
+        # 32 MB receive buffer (~3.8 full rotations) absorbs OS scheduling & FFT bursts
+        self.back_socket = create_inp_socket(my_ip, back_port, 32, warn_frame=True)
+        self.navi_socket = create_inp_socket(my_ip, navi_port, 2, warn_frame=False)
         self.navi_socket.setblocking(False)
         self.curr_bck = BackData(step=1.875, pulse=0, bck=np.zeros((aap, ardp), dtype=np.uint8))
         self.curr_navi = Navi(hdg=0.0, cog=0.0, spd=0.0, sog=0.0, lat=0.0, lon=0.0)
         self.double_counter = 0
         self.ready_vec = np.zeros(aap, dtype=bool)
+        self._pkt_buf = bytearray(2048)
+        self._pkt_mv = memoryview(self._pkt_buf)
+
+        targets: List[Tuple[str, int, str]] = []
+        if navi_out_targets:
+            for host, port, fmt in navi_out_targets:
+                targets.append((str(host), int(port), str(fmt or "nmea").strip().lower()))
+        elif navi_out_addr is not None:
+            targets.append((str(navi_out_addr[0]), int(navi_out_addr[1]),
+                            str(navi_out_format or "nmea").strip().lower()))
+
+        self._navi_targets = targets
+        self._navi_min_interval = (1.0 / float(navi_out_hz)) if (navi_out_hz and navi_out_hz > 0) else 0.0
+        self._navi_out_sock = None
+        self._navi_stop_ev = Event()
+        self._navi_thread: Optional[Thread] = None
+
+        if self._navi_targets:
+            self._navi_out_sock = create_out_socket(0, 1)
+            self._navi_thread = Thread(
+                target=self._navi_forward_loop, name="NaviForward", daemon=True
+            )
+            self._navi_thread.start()
+            desc = ", ".join(f"{h}:{p} ({fmt})" for h, p, fmt in self._navi_targets)
+            rate_s = f"max {navi_out_hz:g} Hz" if self._navi_min_interval > 0 else "unthrottled"
+            log.info(f"Navi forwarder started -> {desc} [{rate_s}]")
+
+    def _navi_forward_loop(self):
+        """Receive navigation packets, coalesce bursts, and forward at <= navi_out_hz.
+
+        Radar grabbers (e.g. IceVision) may emit a type=1 navi packet per spoke
+        (hundreds or thousands of packets/s).  Draining the socket non-blockingly
+        and sleeping `_navi_min_interval` between sends keeps GIL contention near
+        zero and prevents UDP broadcast storms on the ship LAN.
+        """
+        last_err_t = 0.0
+        stat_t0 = time()
+        stat_in = 0
+        stat_out = 0
+        logged_first_stat = False
+
+        while not self._navi_stop_ev.is_set():
+            try:
+                rlist, _, _ = select.select([self.navi_socket], [], [], 0.5)
+            except (OSError, ValueError):
+                if self._navi_stop_ev.is_set():
+                    break
+                continue
+            if not rlist:
+                continue
+
+            # Drain all queued packets in the kernel buffer; keep newest valid Navi
+            latest_navi = None
+            while True:
+                try:
+                    data, _addr = self.navi_socket.recvfrom(128)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                stat_in += 1
+                if len(data) >= _NAV_PKT_SIZE and data[0] == 1:
+                    try:
+                        latest_navi = parse_navi_packet(data)
+                    except ProtocolError:
+                        continue
+
+            if latest_navi is None:
+                continue
+
+            self.curr_navi = latest_navi
+            ts_ms = int(round(time() * 1000))
+            cache = {}
+            for host, port, fmt in self._navi_targets:
+                pkt = cache.get(fmt)
+                if pkt is None:
+                    pkt = pack_navi_packet(latest_navi, utc_ms=ts_ms) if fmt == "bin" else pack_navi_nmea(latest_navi, utc_ms=ts_ms)
+                    cache[fmt] = pkt
+                try:
+                    self._navi_out_sock.sendto(pkt, (host, port))
+                except BlockingIOError:
+                    pass
+                except OSError as exc:
+                    now = time()
+                    if now - last_err_t >= 30.0:
+                        log.warning(f"Navi forward error to {host}:{port}: {exc}")
+                        last_err_t = now
+            stat_out += 1
+
+            now_s = time()
+            dt_stat = now_s - stat_t0
+            if (not logged_first_stat and dt_stat >= 10.0) or dt_stat >= 300.0:
+                in_hz = stat_in / dt_stat
+                out_hz = stat_out / dt_stat
+                if not logged_first_stat or in_hz > 20.0:
+                    log.info(f"Navi stream rate: in={in_hz:.1f} pkt/s -> forwarded={out_hz:.1f} pkt/s")
+                logged_first_stat = True
+                stat_t0 = now_s
+                stat_in = 0
+                stat_out = 0
+
+            if self._navi_min_interval > 0.0:
+                self._navi_stop_ev.wait(self._navi_min_interval)
 
     def get_navi(self) -> Navi:
+        """Return the latest valid navigation snapshot.
+
+        When the independent NaviForward thread is active, curr_navi is updated
+        continuously in the background; otherwise drain the non-blocking socket
+        here and keep the newest valid packet.
         """
-        Keep receiving datagrams until we parse a valid Navi object.
-        - timeout: overall timeout in seconds (None => wait forever).
-        - max_attempts: optional limit on number of packets to try before giving up.
-        Behavior:
-          - If a packet is malformed, it is ignored and we continue (but count attempts).
-          - If the socket times out (while waiting for a packet), raises TimeoutError.
-          - If max_attempts is reached without a valid packet, raises TimeoutError.
-        """
+        if self._navi_thread is not None:
+            return self.curr_navi
 
         last = None
         while True:
@@ -126,69 +237,108 @@ class UdpInputSource(InputSource):
         """
         Collect backscatter lines until every line has both parts received.
 
-        Two separate trackers:
-          ready_vec  — set on part_index=0 arrival; used for duplicate detection
-                       (when part_index=0 arrives for an already-seen line → next
-                       rotation started → double_counter++).
-          part1_seen — set on part_index=1 arrival; the true completion criterion.
-
-        Exit when n_ready >= n (all lines fully received) or
-        double_counter >= max_duplicates (forced early exit: next frame started).
+        Fast zero-allocation path:
+          - sets socket timeout ONCE per frame (instead of twice per packet);
+          - receives directly into preallocated bytearray via recvfrom_into;
+          - tracks completion in O(1) counters (no per-packet np.sum over 4096 lines).
         """
         self.double_counter = 0
-        n = self.curr_bck.bck.shape[0]
-        ready_vec  = np.zeros(n, dtype=bool)  # p0 arrivals — duplicate detection
+        bck_arr = self.curr_bck.bck
+        n = bck_arr.shape[0]
+        ready_vec = np.zeros(n, dtype=bool)   # p0 arrivals — duplicate detection
         part1_seen = np.zeros(n, dtype=bool)  # p1 arrivals — completion criterion
-        n_ready    = 0                         # counter avoids O(n) .all() each packet
-        attempts   = 0
+        n_p0 = 0
+        n_ready = 0
+        attempts = 0
         start_time = time()
+        first_pkt_time = 0.0
 
-        while True:
-            if n_ready >= n:
-                break
-            if self.double_counter >= max_duplicates:
-                break
-            if max_attempts is not None and attempts >= max_attempts:
-                raise TimeoutError(f"Reached max_attempts={max_attempts} without collecting all lines")
-            if overall_timeout is None:
-                recv_timeout = per_recv_timeout
-            else:
-                elapsed = time() - start_time
-                remaining = overall_timeout - elapsed
-                if remaining <= 0:
-                    raise TimeoutError("Overall timeout expired while waiting for backscatter data")
-                recv_timeout = remaining if per_recv_timeout is None else min(remaining, per_recv_timeout)
+        buf = self._pkt_buf
+        payload_mv = self._pkt_mv[_BCK_HEADER_SIZE:_BCK_HEADER_SIZE + _BCK_PAYLOAD_SIZE]
+        unpack_hdr = _BCK_HDR_STRUCT.unpack_from
 
-            attempts += 1
-            try:
-                backpack = self.recv_back_once(timeout=recv_timeout)
-                self.proc_back_packet(backpack, ready_vec, max_duplicates)
-                if backpack.part_index == 1 and not part1_seen[backpack.num_line]:
-                    part1_seen[backpack.num_line] = True
+        old_timeout = self.back_socket.gettimeout()
+        init_timeout = per_recv_timeout
+        if overall_timeout is not None:
+            init_timeout = overall_timeout if per_recv_timeout is None else min(overall_timeout, per_recv_timeout)
+        self.back_socket.settimeout(init_timeout)
+
+        try:
+            while n_ready < n and self.double_counter < max_duplicates:
+                if max_attempts is not None and attempts >= max_attempts:
+                    raise TimeoutError(f"Reached max_attempts={max_attempts} without collecting all lines")
+                if overall_timeout is not None and (attempts & 0xFF) == 0 and attempts > 0:
+                    if (time() - start_time) >= overall_timeout:
+                        raise TimeoutError("Overall timeout expired while waiting for backscatter data")
+
+                attempts += 1
+                try:
+                    nbytes, _addr = self.back_socket.recvfrom_into(buf)
+                except SocketTimeout:
+                    if overall_timeout is not None and (time() - start_time) >= overall_timeout:
+                        raise TimeoutError("Overall timeout expired while waiting for backscatter data")
+                    continue
+
+                if nbytes != _BCK_PKT_SIZE:
+                    continue
+
+                type_field, num_line, step_mm, raw_part, _pad, pulse = unpack_hdr(buf, 0)
+                if type_field != _BCK_TYPE_EXPECTED or num_line >= n:
+                    continue
+                part_index = raw_part - 1
+                if part_index not in (0, 1):
+                    continue
+
+                if first_pkt_time == 0.0:
+                    first_pkt_time = time()
+
+                start = part_index * _BCK_PAYLOAD_SIZE
+                bck_arr[num_line, start:start + _BCK_PAYLOAD_SIZE] = np.frombuffer(payload_mv, dtype=np.uint8)
+                self.curr_bck.pulse = pulse
+                self.curr_bck.step = step_mm * 0.001
+
+                if part_index == 0:
+                    if ready_vec[num_line]:
+                        self.double_counter += 1
+                    else:
+                        ready_vec[num_line] = True
+                        n_p0 += 1
+                elif not part1_seen[num_line]:
+                    part1_seen[num_line] = True
                     n_ready += 1
+        finally:
+            self.back_socket.settimeout(old_timeout)
 
-            except ProtocolError:
-                continue
-            except SocketTimeout:
-                # No packet within per_recv_timeout — keep waiting until the
-                # overall timeout expires (that one raises TimeoutError below).
-                continue
-
+        now_end = time()
         n_recv = n_ready
         if n_recv < n:
             pct = 100.0 * n_recv / n
+            span_s = (now_end - first_pkt_time) if first_pkt_time > 0.0 else (now_end - start_time)
             print()
             log.warning(
-                f'Frame incomplete: {n_recv}/{n} lines ({pct:.0f}%) — packet loss.')
-        # Return a copy: the next get_bck() call immediately overwrites self.curr_bck.bck
-        # with new frame data while the previous frame may still be in the processing queue.
-        # recv_time stamps rotation completion → drives live RPM estimation in the processor.
+                f"Frame incomplete: {n_recv}/{n} lines ({pct:.0f}%) — "
+                f"p0={n_p0} p1={n_recv} dup={self.double_counter} span={span_s:.2f}s"
+            )
         return BackData(self.curr_bck.step, self.curr_bck.pulse,
-                        self.curr_bck.bck.copy(), n_recv, recv_time=time())
+                        bck_arr.copy(), n_recv, recv_time=now_end)
 
     def close(self):
-        self.back_socket.close()
-        self.navi_socket.close()
+        self._navi_stop_ev.set()
+        try:
+            self.navi_socket.close()
+        except Exception:
+            pass
+        if self._navi_thread is not None and self._navi_thread.is_alive():
+            self._navi_thread.join(timeout=2.0)
+        if self._navi_out_sock is not None:
+            try:
+                self._navi_out_sock.close()
+            except Exception:
+                pass
+        try:
+            self.back_socket.close()
+        except Exception:
+            pass
 
 
 class NCInputSource(InputSource):

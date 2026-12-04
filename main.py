@@ -70,12 +70,27 @@ def _build_source(cfg):
             end_ind=int(cfg.input.get("bt8_end", 100000)),
             pulse=int(cfg.input.get("bt8_pulse", 2)),
         )
+    navi_fmt = (cfg.output.get("navi_out_format") or "nmea").strip().lower()
+    navi_hz_raw = (cfg.output.get("navi_out_hz") or "2").strip()
+    navi_hz = float(navi_hz_raw) if navi_hz_raw else 2.0
+    navi_targets = []
+    navi_ip1   = (cfg.output.get("navi_out_ip")   or "").strip()
+    navi_port1 = (cfg.output.get("navi_out_port") or "").strip()
+    if navi_ip1 and navi_port1:
+        navi_targets.append((navi_ip1, int(navi_port1), navi_fmt))
+    navi_ip2   = (cfg.output.get("navi_out_ip2")   or "").strip()
+    navi_port2 = (cfg.output.get("navi_out_port2") or "").strip()
+    if navi_ip2 and navi_port2:
+        navi_fmt2 = (cfg.output.get("navi_out_format2") or navi_fmt).strip().lower()
+        navi_targets.append((navi_ip2, int(navi_port2), navi_fmt2))
     return UdpInputSource(
         cfg.input["my_ip"],
         int(cfg.input["back_port"]),
         int(cfg.input["navi_port"]),
         cfg.const.AAP,
         cfg.const.ARDP,
+        navi_out_targets=navi_targets or None,
+        navi_out_hz=navi_hz,
     )
 
 
